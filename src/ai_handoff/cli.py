@@ -2,27 +2,62 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
+import uuid
 from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .core import TARGETS, prompt_for, recent_requests, render, slug
+from .core import (TARGETS, handoff_dir, is_within, list_handoffs, next_steps_of, prompt_for, recent_requests,
+                   render, slug)
 
 
-def _write(path, text):
-    """Write UTF-8 with LF endings (Path.write_text has no newline= before Python 3.10)."""
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
+def _create_exclusive(path: Path, text: str) -> None:
+    """Create path as UTF-8/LF, all at once, raising FileExistsError instead of ever overwriting."""
+    data = text.encode("utf-8")
+    tmp = path.with_name(f".handoff-{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "xb") as fh:
+            fh.write(data)
+        try:
+            os.link(tmp, path)  # atomic, and fails when the name is taken
+            return
+        except FileExistsError:
+            raise
+        except OSError:
+            pass  # filesystem without hard links
+        fh = open(path, "xb")
+        try:
+            with fh:
+                fh.write(data)
+        except BaseException:
+            path.unlink()  # we created it just now
+            raise
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _create_unique(folder: Path, stem: str, text: str) -> Path:
+    n = 1
+    while True:
+        path = folder / (f"{stem}.md" if n == 1 else f"{stem}-{n}.md")
+        try:
+            _create_exclusive(path, text)
+            return path
+        except FileExistsError:
+            n += 1
 
 
 def copy_to_clipboard(text: str) -> bool:
     for cmd in (["clip"], ["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]):
             try:
-                subprocess.run(cmd, input=text.encode("utf-16le" if cmd[0] == "clip" else "utf-8"), check=True)
+                subprocess.run(cmd, input=text.encode("utf-16le" if cmd[0] == "clip" else "utf-8"), check=True,
+                               timeout=10)
                 return True
             except (OSError, subprocess.SubprocessError):
                 continue
@@ -38,6 +73,11 @@ def _read(value):
     return value or ""
 
 
+def _refuse(message: str) -> int:
+    print(f"error: {message}", file=sys.stderr)
+    return 2
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="ai-handoff", description="Write a handoff file so another AI "
                                  "(Claude, Codex, Gemini, ChatGPT) can continue your task when you hit a limit.")
@@ -50,8 +90,10 @@ def main(argv=None) -> int:
     c.add_argument("--notes", default="", help="free notes; '-' reads stdin")
     c.add_argument("--to", choices=sorted(TARGETS), default="any", help="who continues (tailors the prompt)")
     c.add_argument("--dir", default=".", help="project root (default: .)")
-    c.add_argument("--out", help="output path (default: docs/handoffs/<date>-<goal>.md)")
-    c.add_argument("--no-logs", action="store_true", help="don't read recent requests from Claude/Codex logs")
+    c.add_argument("--out", help="output path, must not exist (default: docs/handoffs/<date>-<goal>.md)")
+    c.add_argument("--include-logs", action="store_true",
+                   help="opt in: add your recent requests from Claude/Codex logs for this project (redacted)")
+    c.add_argument("--no-logs", action="store_true", help="never read logs (the default; wins over --include-logs)")
     c.add_argument("--stdout", action="store_true", help="print the handoff instead of writing a file")
     c.add_argument("--copy", action="store_true", help="copy the ready-to-paste prompt to the clipboard")
     p = sub.add_parser("prompt", help="print the paste-ready prompt for an existing handoff")
@@ -59,6 +101,8 @@ def main(argv=None) -> int:
     p.add_argument("--to", choices=sorted(TARGETS), default="any")
     ls = sub.add_parser("list", help="list handoffs in docs/handoffs")
     ls.add_argument("--dir", default=".")
+    r = sub.add_parser("resume", help="show the newest handoff and its next steps")
+    r.add_argument("--dir", default=".")
     ap.add_argument("--version", action="version", version=f"ai-handoff {__version__}")
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--version"):
@@ -75,27 +119,44 @@ def main(argv=None) -> int:
         content = path.read_text(encoding="utf-8") if a.to == "chatgpt" else ""
         print(prompt_for(a.to, str(path).replace("\\", "/"), content))
         return 0
-    if a.cmd == "list":
-        d = Path(a.dir) / "docs" / "handoffs"
-        files = sorted(d.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True) if d.is_dir() else []
-        for f in files:
-            print(f"{datetime.fromtimestamp(f.stat().st_mtime):%Y-%m-%d %H:%M}  {f.as_posix()}")
+    if a.cmd in ("list", "resume"):
+        root = Path(a.dir).resolve()
+        files = list_handoffs(root)
         if not files:
             print("no handoffs yet — run `ai-handoff --goal \"...\"`")
+            return 0 if a.cmd == "list" else 1
+        if a.cmd == "list":
+            for f in files:
+                shown = (Path(a.dir) / f.relative_to(root)).as_posix()
+                print(f"{datetime.fromtimestamp(f.stat().st_mtime):%Y-%m-%d %H:%M}  {shown}")
+        else:
+            print(f"Latest handoff: {files[0].relative_to(root).as_posix()}\n")
+            print(next_steps_of(files[0]) or "(no 'Next steps' in this file)")
         return 0
 
     root = Path(a.dir).resolve()
+    out = Path(a.out) if a.out else None
+    if out and not a.stdout and os.path.lexists(out):
+        return _refuse(f"{out} already exists; choose another --out path")
+    if not out and not a.stdout and not is_within(handoff_dir(root), root):
+        return _refuse("docs/handoffs points outside the project; use --out to choose a path explicitly")
     goal = _read(a.goal)
     doc = render(root, goal=goal, done=_read(a.done), next_steps=_read(a.next_steps),
                  blockers=_read(a.blockers), notes=_read(a.notes), target=a.to,
-                 requests=None if a.no_logs else recent_requests(root))
+                 requests=recent_requests(root) if a.include_logs and not a.no_logs else None)
     if a.stdout:
         print(doc)
         return 0
-    out = Path(a.out) if a.out else root / "docs" / "handoffs" / \
-        f"{datetime.now():%Y-%m-%d-%H%M}-{slug(goal.splitlines()[0] if goal else root.name)}.md"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    _write(out, doc)
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            _create_exclusive(out, doc)
+        except FileExistsError:
+            return _refuse(f"{out} already exists; choose another --out path")
+    else:
+        handoff_dir(root).mkdir(parents=True, exist_ok=True)
+        stem = f"{datetime.now():%Y-%m-%d-%H%M}-{slug(goal.splitlines()[0] if goal else root.name)}"
+        out = _create_unique(handoff_dir(root), stem, doc)
     try:
         shown = out.resolve().relative_to(root).as_posix()
     except ValueError:

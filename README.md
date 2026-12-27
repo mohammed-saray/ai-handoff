@@ -37,9 +37,9 @@ Compaction summaries stay inside one tool. A plain Markdown handoff works with
 | Repository state | branch, HEAD, ahead/behind upstream |
 | Changed files + diffstat | `git status` / `git diff HEAD --stat` |
 | Recent commits | `git log` |
-| TODO / FIXME | scanned in the changed files only |
+| TODO / FIXME | scanned in changed files inside the project only (symlinks leaving it and secret-looking filenames are skipped) |
 | How to verify | detected from `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile` |
-| What the user was asking | the last requests from your **Claude Code** and **Codex CLI** sessions for this folder (read locally; turn off with `--no-logs`) |
+| What the user was asking | **off by default.** With `--include-logs`: your last requests from **Claude Code** and **Codex CLI** sessions for this folder, redacted |
 | Rules for the next agent | short rules so it doesn't redo work and updates the file when it stops |
 
 ## Install
@@ -58,9 +58,27 @@ ai-handoff --stdout                                   # print instead of writing
 ai-handoff --to chatgpt --copy                        # copy a prompt with the whole file inlined (for web chats)
 ai-handoff prompt docs/handoffs/x.md --to claude      # re-print the paste prompt later
 ai-handoff list                                       # newest handoffs first
+ai-handoff resume                                     # newest handoff and its next steps
+ai-handoff --include-logs                             # opt in to recent requests from session logs
 ```
 
-Targets: `claude`, `codex`, `gemini`, `chatgpt`, `copilot`, `any`.
+Targets: `claude`, `codex`, `gemini`, `antigravity`, `chatgpt`, `copilot`, `any`.
+The `antigravity` prompt keeps the agent inside the workspace and asks before destructive steps.
+
+### Files are never overwritten
+
+Creating twice gives `name.md`, then `name-2.md`. `--out` refuses a path that already exists
+(exit code 2). The default folder is refused if `docs/handoffs` resolves outside the project.
+
+`list` and `resume` look only in `docs/handoffs` and skip symlinks, folders, files over 1 MB,
+non-UTF-8 files and files that don't start with `# Handoff`. "Newest" means last modified; equal
+times are ordered by longer name, then later name. `resume` only prints, it never runs anything.
+
+### Agent skill
+
+[`skills/ai-handoff/SKILL.md`](skills/ai-handoff/SKILL.md) is a portable skill for ChatGPT, Codex,
+Claude Code and Antigravity. Copy the `ai-handoff` folder into your tool's skills folder. It is not
+installed by `pipx`.
 
 ### Tip: let the agent write its own handoff
 
@@ -72,18 +90,25 @@ When I say "handoff", run `ai-handoff --goal "<task>" --done "<what you did>" --
 
 ## Privacy
 
-Everything runs locally. Session logs are read only to pull out your last few
-requests for **this folder**, and the result goes only into the file you write.
+Everything runs locally and **session logs are not read unless you pass `--include-logs`**
+(`--no-logs` still works and wins if both are given). When you opt in:
+
+- only requests recorded with this project's working directory are used; uncertain records are skipped
+- only the last 2 MB of each log file is read (newest 3 Claude, 40 Codex files at most)
+- at most 5 requests per tool, 600 characters each
+- recognizable keys, tokens, passwords, private keys and email addresses become `[REDACTED]`
+
+Redaction is best effort and also applies to TODO lines and commit subjects. Text you pass with
+`--goal`, `--done`, `--next`, `--notes`, file paths and branch names are written as they are.
 Check the file before you share it.
 
 ## Limitations
 
-- Prompts from session logs are cut to 600 characters each.
+- Prompts from session logs are cut to 600 characters each; very long sessions lose older requests.
 - Gemini CLI logs aren't read yet (contributions welcome).
 
 ## Roadmap
 
-- [ ] `ai-handoff resume` to show the newest handoff and its next steps
 - [ ] Gemini CLI and Cursor session import
 - [ ] Optional short AI summary of the diff (bring your own model)
 
