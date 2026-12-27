@@ -62,10 +62,11 @@ class HandoffTests(unittest.TestCase):
         cdir = home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.root.resolve()))
         cdir.mkdir(parents=True)
         rows = [
-            {"type": "user", "message": {"role": "user", "content": "add dark mode to settings"}},
+            {"type": "user", "cwd": str(self.root), "message": {"role": "user", "content": "add dark mode to settings"}},
             {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}},
             {"type": "user", "isMeta": True, "message": {"content": "<command>meta</command>"}},
-            {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "also fix the tests"}]}},
+            {"type": "user", "cwd": str(self.root),
+             "message": {"role": "user", "content": [{"type": "text", "text": "also fix the tests"}]}},
         ]
         (cdir / "s.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
         sess = home / ".codex" / "sessions" / "2026"
