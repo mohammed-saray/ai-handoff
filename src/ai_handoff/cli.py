@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import os
 import shutil
 import subprocess
@@ -11,12 +13,23 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .core import (TARGETS, handoff_dir, is_within, list_handoffs, next_steps_of, prompt_for, recent_requests,
-                   render, slug)
+from .core import (HANDOFF_MAX_BYTES, TARGETS, handoff_dir, is_within, next_steps_of, prompt_for,
+                   recent_requests, render, scan_handoffs, slug)
+
+# os.link failures that mean "this filesystem can't hard link". Anything else is a real write error.
+_NO_LINK_ERRNOS = {None, errno.EPERM, errno.EACCES, errno.ENOSYS, errno.EMLINK, errno.EOPNOTSUPP,
+                   getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}
+_NO_LINK_WINERRORS = {1, 50}  # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED
+_HEADER_BYTES = len(b"# Handoff")
+_OUTSIDE = "docs/handoffs points outside the project; use --out to choose a path explicitly"
 
 
 def _create_exclusive(path: Path, text: str) -> None:
-    """Create path as UTF-8/LF, all at once, raising FileExistsError instead of ever overwriting."""
+    """Create path as UTF-8/LF, raising FileExistsError instead of ever overwriting.
+
+    A reader never sees a partial handoff: the file is hard-linked into place when complete, or, without
+    hard links, its "# Handoff" header is written last so resume/list skip it until then.
+    """
     data = text.encode("utf-8")
     tmp = path.with_name(f".handoff-{uuid.uuid4().hex}.tmp")
     try:
@@ -27,17 +40,23 @@ def _create_exclusive(path: Path, text: str) -> None:
             return
         except FileExistsError:
             raise
-        except OSError:
-            pass  # filesystem without hard links
+        except OSError as exc:
+            if exc.errno not in _NO_LINK_ERRNOS and getattr(exc, "winerror", None) not in _NO_LINK_WINERRORS:
+                raise
         fh = open(path, "xb")
         try:
             with fh:
-                fh.write(data)
+                fh.write(bytes(len(data[:_HEADER_BYTES])) + data[_HEADER_BYTES:])
+                fh.flush()
+                os.fsync(fh.fileno())
+                fh.seek(0)
+                fh.write(data[:_HEADER_BYTES])
         except BaseException:
-            path.unlink()  # we created it just now
+            with contextlib.suppress(OSError):
+                path.unlink()  # we created it just now
             raise
     finally:
-        if tmp.exists():
+        with contextlib.suppress(OSError):
             tmp.unlink()
 
 
@@ -85,10 +104,10 @@ def _refuse(message: str) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="ai-handoff", description="Write a handoff file so another AI "
+    ap = argparse.ArgumentParser(prog="ai-handoff", allow_abbrev=False, description="Write a handoff file so another AI "
                                  "(Claude, Codex, Gemini, ChatGPT) can continue your task when you hit a limit.")
     sub = ap.add_subparsers(dest="cmd")
-    c = sub.add_parser("create", help="write a handoff file (default)")
+    c = sub.add_parser("create", allow_abbrev=False, help="write a handoff file (default)")
     c.add_argument("--goal", "-g", default="", help="what the task is (text or a file path)")
     c.add_argument("--done", "-d", default="", help="what is finished")
     c.add_argument("--next", "-n", dest="next_steps", default="", help="what to do next")
@@ -102,12 +121,12 @@ def main(argv=None) -> int:
     c.add_argument("--no-logs", action="store_true", help="never read logs (the default; wins over --include-logs)")
     c.add_argument("--stdout", action="store_true", help="print the handoff instead of writing a file")
     c.add_argument("--copy", action="store_true", help="copy the ready-to-paste prompt to the clipboard")
-    p = sub.add_parser("prompt", help="print the paste-ready prompt for an existing handoff")
+    p = sub.add_parser("prompt", allow_abbrev=False, help="print the paste-ready prompt for an existing handoff")
     p.add_argument("file")
     p.add_argument("--to", choices=sorted(TARGETS), default="any")
-    ls = sub.add_parser("list", help="list handoffs in docs/handoffs")
+    ls = sub.add_parser("list", allow_abbrev=False, help="list handoffs in docs/handoffs")
     ls.add_argument("--dir", default=".")
-    r = sub.add_parser("resume", help="show the newest handoff and its next steps")
+    r = sub.add_parser("resume", allow_abbrev=False, help="show the newest handoff and its next steps")
     r.add_argument("--dir", default=".")
     ap.add_argument("--version", action="version", version=f"ai-handoff {__version__}")
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -139,17 +158,18 @@ def main(argv=None) -> int:
 
     if a.cmd in ("list", "resume"):
         root = Path(a.dir).resolve()
-        files = list_handoffs(root)
+        files = scan_handoffs(root)
         if not files:
             print("no handoffs yet — run `ai-handoff --goal \"...\"`")
             return 0 if a.cmd == "list" else 1
         if a.cmd == "list":
-            for f in files:
-                shown = (Path(a.dir) / f.relative_to(root)).as_posix()
-                print(f"{datetime.fromtimestamp(f.stat().st_mtime):%Y-%m-%d %H:%M}  {shown}")
+            for path, mtime_ns, _ in files:
+                shown = (Path(a.dir) / path.relative_to(root)).as_posix()
+                print(f"{datetime.fromtimestamp(mtime_ns / 1e9):%Y-%m-%d %H:%M}  {shown}")
         else:
-            print(f"Latest handoff: {files[0].relative_to(root).as_posix()}\n")
-            print(next_steps_of(files[0]) or "(no 'Next steps' in this file)")
+            path, _, text = files[0]
+            print(f"Latest handoff: {path.relative_to(root).as_posix()}\n")
+            print(next_steps_of(text) or "(no 'Next steps' in this file)")
         return 0
 
     root = Path(a.dir).resolve()
@@ -157,7 +177,7 @@ def main(argv=None) -> int:
     if out and not a.stdout and os.path.lexists(out):
         return _refuse(f"{out} already exists; choose another --out path")
     if not out and not a.stdout and not is_within(handoff_dir(root), root):
-        return _refuse("docs/handoffs points outside the project; use --out to choose a path explicitly")
+        return _refuse(_OUTSIDE)
     try:
         goal, done, next_steps, blockers, notes = (
             _read(v) for v in (a.goal, a.done, a.next_steps, a.blockers, a.notes))
@@ -168,16 +188,32 @@ def main(argv=None) -> int:
     if a.stdout:
         print(doc)
         return 0
-    if out:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            _create_exclusive(out, doc)
-        except FileExistsError:
-            return _refuse(f"{out} already exists; choose another --out path")
-    else:
-        handoff_dir(root).mkdir(parents=True, exist_ok=True)
-        stem = f"{datetime.now():%Y-%m-%d-%H%M}-{slug(goal.splitlines()[0] if goal else root.name)}"
-        out = _create_unique(handoff_dir(root), stem, doc)
+    size = len(doc.encode("utf-8"))
+    if size > HANDOFF_MAX_BYTES:
+        limit = f"handoff is too large ({size} bytes, limit {HANDOFF_MAX_BYTES}) for resume and list"
+        if not out:
+            return _refuse(f"{limit}; shorten the input")
+        print(f"warning: {limit}; they will skip it", file=sys.stderr)
+    try:
+        if out:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                _create_exclusive(out, doc)
+            except FileExistsError:
+                return _refuse(f"{out} already exists; choose another --out path")
+        else:
+            # Check again now: reading inputs and logs took time. Then pin the real folder and re-check it.
+            folder = handoff_dir(root)
+            if not is_within(folder, root):
+                return _refuse(_OUTSIDE)
+            folder.mkdir(parents=True, exist_ok=True)
+            folder = folder.resolve()
+            if not is_within(folder, root):
+                return _refuse(_OUTSIDE)
+            stem = f"{datetime.now():%Y-%m-%d-%H%M}-{slug(goal.splitlines()[0] if goal else root.name)}"
+            out = _create_unique(folder, stem, doc)
+    except OSError as exc:
+        return _refuse(f"cannot write the handoff: {exc.strerror or exc}")
     try:
         shown = out.resolve().relative_to(root).as_posix()
     except ValueError:

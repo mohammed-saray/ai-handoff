@@ -18,6 +18,10 @@ Changed behavior (privacy and safety):
 
 - Agents record progress in a new handoff instead of editing the old one.
 
+- Abbreviated options such as `--include` are no longer accepted.
+- Command detection reads only regular files inside the project, up to 500 KB.
+- A default handoff over 1 MB is refused (`--out` warns), matching what `resume` can read.
+
 Added:
 
 - Manual drafting/resume in the skill for web-only assistants.
@@ -30,6 +34,9 @@ Fixed:
 - Codex requests made after switching to another project could be included.
 - Empty `CODEX_HOME` read `./sessions`.
 - Crashes on malformed log records and `package.json`; clipboard tools could hang.
+- Codex context now ends on any conflicting `cwd` or malformed record.
+- Lone UTF-16 surrogates in logs crashed output; files vanishing crashed `list` and `resume`.
+- Without hard links, `resume` could see a half-written handoff.
 
 ## 0.1.0 — 2026-11-14
 

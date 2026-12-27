@@ -85,6 +85,9 @@ editing the old one. These are instructions to a model, not an enforced sandbox.
 
 Creating twice gives `name.md`, then `name-2.md`. `--out` refuses a path that already exists
 (exit code 2). The default folder is refused if `docs/handoffs` resolves outside the project.
+This is re-checked just before writing, but it cannot fully stop another program that swaps
+folders at that exact moment, so don't run the tool in a folder someone else is changing.
+A handoff over 1 MB (UTF-8 bytes) is refused. Options must be typed in full.
 
 `list` and `resume` look only in `docs/handoffs` and skip symlinks, folders, files over 1 MB,
 non-UTF-8 files and files that don't start with `# Handoff`. **That first-line header is required:**
