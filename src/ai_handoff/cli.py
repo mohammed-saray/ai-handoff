@@ -65,12 +65,18 @@ def copy_to_clipboard(text: str) -> bool:
 
 
 def _read(value):
-    if value == "-":
-        return sys.stdin.read()
-    p = Path(value) if value and len(value) < 260 else None
-    if p and p.is_file():
-        return p.read_text(encoding="utf-8")
-    return value or ""
+    """The text itself, stdin for '-', or the contents of the file it names. ValueError if unreadable."""
+    try:
+        if value == "-":
+            return sys.stdin.read()
+        p = Path(value) if value and len(value) < 260 else None
+        try:
+            is_file = bool(p) and p.is_file()
+        except (OSError, ValueError):
+            is_file = False  # not a usable path, so it is plain text
+        return p.read_text(encoding="utf-8") if is_file else value or ""
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"cannot read {'stdin' if value == '-' else value} as UTF-8 text") from exc
 
 
 def _refuse(message: str) -> int:
@@ -116,9 +122,21 @@ def main(argv=None) -> int:
 
     if a.cmd == "prompt":
         path = Path(a.file)
-        content = path.read_text(encoding="utf-8") if a.to == "chatgpt" else ""
-        print(prompt_for(a.to, str(path).replace("\\", "/"), content))
+        try:
+            if not path.is_file():
+                return _refuse(f"{path} is not a file")
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError, ValueError):
+            return _refuse(f"cannot read {path} as UTF-8 text")
+        print(prompt_for(a.to, str(path).replace("\\", "/"), content if a.to == "chatgpt" else ""))
         return 0
+    try:
+        is_dir = Path(a.dir).is_dir()
+    except (OSError, ValueError):
+        is_dir = False
+    if not is_dir:
+        return _refuse(f"--dir {a.dir} is not a folder")
+
     if a.cmd in ("list", "resume"):
         root = Path(a.dir).resolve()
         files = list_handoffs(root)
@@ -140,9 +158,12 @@ def main(argv=None) -> int:
         return _refuse(f"{out} already exists; choose another --out path")
     if not out and not a.stdout and not is_within(handoff_dir(root), root):
         return _refuse("docs/handoffs points outside the project; use --out to choose a path explicitly")
-    goal = _read(a.goal)
-    doc = render(root, goal=goal, done=_read(a.done), next_steps=_read(a.next_steps),
-                 blockers=_read(a.blockers), notes=_read(a.notes), target=a.to,
+    try:
+        goal, done, next_steps, blockers, notes = (
+            _read(v) for v in (a.goal, a.done, a.next_steps, a.blockers, a.notes))
+    except ValueError as exc:
+        return _refuse(str(exc))
+    doc = render(root, goal=goal, done=done, next_steps=next_steps, blockers=blockers, notes=notes, target=a.to,
                  requests=recent_requests(root) if a.include_logs and not a.no_logs else None)
     if a.stdout:
         print(doc)
@@ -164,7 +185,7 @@ def main(argv=None) -> int:
     prompt = prompt_for(a.to, shown, doc)
     print(f"✓ handoff written: {shown}  (~{len(doc) // 4} tokens)\n")
     print(f"Paste this into {TARGETS[a.to]}:\n")
-    print(prompt if a.to != "chatgpt" else prompt[:300] + " …[full file content]")
+    print(prompt if a.to != "chatgpt" else prompt.split("\n---\n")[0] + "\n---\n…[full file content]")
     if a.copy:
         print("\n(copied to clipboard)" if copy_to_clipboard(prompt) else "\n(clipboard tool not found)")
     return 0

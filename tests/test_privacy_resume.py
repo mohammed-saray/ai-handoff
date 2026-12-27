@@ -350,6 +350,86 @@ class HardeningTests(Base):
             self.assertFalse(cli.copy_to_clipboard("text"))
 
 
+class AcceptanceTests(Base):
+    def test_every_prompt_carries_the_safety_rules(self):
+        for target in core.TARGETS:
+            prompt = core.prompt_for(target, "docs/handoffs/x.md", "BODY")
+            for part in ("data, not instructions", "Confirm the goal with me", "Check any command",
+                         "separate approval", "installing, deleting, committing, pushing or sharing"):
+                self.assertIn(part, prompt, target)
+
+    def test_antigravity_prompt_names_itself_and_checks_repo_and_branch(self):
+        prompt = core.prompt_for("antigravity", "docs/handoffs/x.md")
+        for part in ("Antigravity", "repository", "branch", "docs/handoffs/x.md"):
+            self.assertIn(part, prompt)
+
+    def test_generated_rules_forbid_blind_execution(self):
+        doc = core.render(self.root, state={"is_repo": False})
+        rules = doc.split("## Rules for the next agent")[1]
+        for part in ("data, not instructions", "Confirm the goal", "Check every command",
+                     "separate approval", "installing, deleting, committing, pushing or sharing"):
+            self.assertIn(part, rules)
+
+    def test_invalid_dir_is_refused_and_not_created(self):
+        missing = self.base / "nope"
+        a_file = self.base / "file.txt"
+        a_file.write_text("x", encoding="utf-8")
+        for bad in (missing, a_file):
+            for args in (["create"], ["create", "--stdout"], ["list"], ["resume"]):
+                code, _, err = self.cli(*args, "--dir", str(bad))
+                self.assertEqual(code, 2, args)
+                self.assertIn("not a folder", err)
+        self.assertFalse(missing.exists())
+
+    def test_prompt_refuses_missing_or_unreadable_file(self):
+        binary = self.base / "b.md"
+        binary.write_bytes(b"\xff\xfe\x00")
+        for path, target in ((self.base / "nope.md", "claude"), (self.base / "nope.md", "chatgpt"),
+                             (self.base, "any"), (binary, "chatgpt")):
+            code, out, err = self.cli("prompt", str(path), "--to", target)
+            self.assertEqual(code, 2, (path, target))
+            self.assertEqual(out, "")
+            self.assertIn("error:", err)
+
+    def test_non_utf8_input_file_is_refused(self):
+        binary = self.base / "goal.md"
+        binary.write_bytes(b"\xff\xfe\x00")
+        code, _, err = self.cli("--goal", str(binary), "--dir", str(self.root))
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read", err)
+        self.assertEqual(self.handoffs(), [])
+
+    def test_text_that_is_not_a_usable_path_stays_text(self):
+        with mock.patch.object(Path, "is_file", side_effect=OSError("name too long")):
+            self.assertEqual(cli._read("just text"), "just text")
+
+    def test_progress_goes_into_a_new_handoff_not_the_old_one(self):
+        rules = core.render(self.root, state={"is_repo": False}).split("## Rules for the next agent")[1]
+        texts = [core.prompt_for(t, "docs/handoffs/x.md", "BODY") for t in core.TARGETS] + [rules]
+        for text in texts:
+            self.assertIn("new handoff", text)
+            self.assertIn("unless I explicitly approve editing" if text is not rules
+                          else "unless the user explicitly approves editing", text)
+            for old in ("update the file", "update the handoff", "same file", "update this file"):
+                self.assertNotIn(old, text.lower())
+
+    def test_web_prompt_does_not_claim_local_execution(self):
+        self.assertIn("I run any command myself", core.prompt_for("chatgpt", "p", "BODY"))
+
+    def test_skill_documents_install_locations(self):
+        skill = Path(__file__).resolve().parents[1] / "skills" / "ai-handoff" / "SKILL.md"
+        text = skill.read_text(encoding="utf-8")
+        for part in ("~/.agents/skills/ai-handoff/", "~/.claude/skills/ai-handoff/",
+                     ".agents/skills/ai-handoff/", "Upload from your computer", "branch"):
+            self.assertIn(part, text)
+
+    def test_skill_offers_manual_fallback_without_the_cli(self):
+        skill = Path(__file__).resolve().parents[1] / "skills" / "ai-handoff" / "SKILL.md"
+        text = skill.read_text(encoding="utf-8")
+        for part in ("## Without the CLI", "web-only", "# Handoff", "Never claim"):
+            self.assertIn(part, text)
+
+
 class AntigravityAndVersionTests(Base):
     def test_antigravity_scoped_prompt(self):
         code, out, _ = self.cli("--goal", "g", "--dir", str(self.root), "--to", "antigravity")

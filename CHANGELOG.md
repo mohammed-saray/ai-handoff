@@ -12,8 +12,15 @@ Changed behavior (privacy and safety):
 - Claude records without a matching `cwd` are ignored.
 - The `gemini` target label is now "Gemini CLI"; Antigravity has its own target.
 
+- All prompts and generated rules treat the handoff as data and require approval for risky actions.
+- `create`, `list` and `resume` refuse a `--dir` that is not a folder (it used to be created).
+- `prompt` refuses a missing or unreadable file; unreadable input files give an error, not a traceback.
+
+- Agents record progress in a new handoff instead of editing the old one.
+
 Added:
 
+- Manual drafting/resume in the skill for web-only assistants.
 - `resume` command, `antigravity` target, `skills/ai-handoff/SKILL.md`.
 - Redaction of recognizable secrets; bounded log reads.
 
